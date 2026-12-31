@@ -133,6 +133,7 @@ impl Editor {
 
     pub(super) fn can_apply(&self) -> bool {
         self.form.is_none()
+            && self.scenario.validate_motion().is_ok()
             && (self.scenario.events.is_empty() || parse_delay(&self.delay).is_some())
     }
 
@@ -292,6 +293,8 @@ impl Editor {
         for point in &mut remaining {
             point.offset_micros -= first_offset;
         }
+        self.scenario
+            .update_release_orders(|row, point| row == index && selection.points.contains(&point));
         self.scenario.events[index] = TimedEvent {
             delay_micros: delay,
             event: Event::MousePath { points: remaining },
@@ -586,6 +589,8 @@ impl Editor {
                 ui.allocate_ui(egui::vec2(ui.available_width(), 20.0), |ui| {
                     if let Some(error) = &self.error {
                         ui.colored_label(ui.visuals().error_fg_color, error);
+                    } else if let Err(error) = self.scenario.validate_motion() {
+                        ui.colored_label(ui.visuals().error_fg_color, error.to_string());
                     }
                 });
             });
@@ -1293,6 +1298,49 @@ fn button_name(button: MouseButton) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regression_delete_preserves_modifier_release() {
+        for all in [false, true] {
+            let json = br#"{"version":2,"events":[
+            {"delay_micros":0,"event":{"type":"key_span","key":"ControlLeft","duration_micros":10,"release_order":2}},
+            {"delay_micros":10,"event":{"type":"mouse_path","points":[{"x":1,"y":1,"offset_micros":0},{"x":2,"y":2,"offset_micros":0}]}},
+            {"delay_micros":0,"event":{"type":"key_down","key":"V"}}
+            ]}"#;
+            let scenario = crate::storage::read_json(json.as_slice()).unwrap();
+            let mut editor = Editor::new(scenario);
+            if all {
+                editor.select(1);
+            } else {
+                editor.select_path_point(1, 0, egui::Modifiers::NONE);
+            }
+            editor.delete_selection();
+            let events = editor.scenario.expand_recorded().unwrap().events;
+            assert!(matches!(
+                events.last().unwrap().event,
+                Event::KeyDown { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn regression_missing_motion_origin_blocks_apply() {
+        let scenario = crate::storage::read_json(
+            br#"{"version":2,"events":[
+        {"delay_micros":0,"event":{"type":"mouse_move","x":0,"y":0}},
+        {"delay_micros":0,"event":{"type":"mouse_move_smooth","x":1,"y":1,"duration_ms":20}},
+        {"delay_micros":0,"event":{"type":"key_span","key":"A","duration_micros":10}}
+        ]}"#
+            .as_slice(),
+        )
+        .unwrap();
+        let mut editor = Editor::new(scenario);
+        editor.delete_selection();
+        assert!(!editor.can_apply());
+        editor.delete_selection();
+        assert!(editor.can_apply());
+        assert_eq!(editor.scenario.events.len(), 1);
+    }
 
     #[test]
     fn merging_selected_rows_creates_a_hold_for_the_pressed_key() {

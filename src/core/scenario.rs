@@ -93,6 +93,7 @@ impl Scenario {
             }
             delay = 0;
         }
+        self.update_release_orders(|index, _| indices.contains(&index));
         delay = 0;
         let mut index = 0;
         self.events.retain_mut(|event| {

@@ -3,7 +3,7 @@ use std::mem::size_of;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::TryRecvError;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
@@ -100,13 +100,21 @@ pub fn play_with_updates(
             "Сценарий использует координаты окна. Запусти его в графическом интерфейсе Keyo",
         ));
     }
-    play_with_target(scenario, options, cancelled, None, report)
+    play_with_target(
+        scenario,
+        options,
+        cancelled,
+        Arc::new(AtomicBool::new(false)),
+        None,
+        report,
+    )
 }
 
 pub(crate) fn play_with_target(
     scenario: Scenario,
     options: PlaybackOptions,
     cancelled: &AtomicBool,
+    worker_stop: Arc<AtomicBool>,
     target: Option<target::PlaybackTarget>,
     mut report: impl FnMut(PlaybackUpdate),
 ) -> io::Result<PlaybackOutcome> {
@@ -115,7 +123,7 @@ pub(crate) fn play_with_target(
         .try_lock()
         .map_err(|_| io::Error::other("Адаптер Windows уже занят или завершился с ошибкой"))?;
     let desktop = Desktop::current()?;
-    validate(&scenario, Some(desktop))?;
+    let scenario = prepare(&scenario, Some(desktop))?;
     if cancelled.load(Ordering::Relaxed) {
         return Ok(PlaybackOutcome::Stopped);
     }
@@ -151,9 +159,13 @@ pub(crate) fn play_with_target(
     }
     let check_target = move || target.map_or(Ok(()), target::PlaybackTarget::check_focus);
     check_target()?;
-    let playback = player::play_with_guard(
+    if stop() {
+        return Ok(PlaybackOutcome::Stopped);
+    }
+    let playback = player::play_prepared(
         scenario,
         options,
+        worker_stop,
         move |event| {
             check_target()?;
             if let Some(window) = window_coordinates {
@@ -187,7 +199,7 @@ pub(crate) fn play_with_target(
             }
         }
         match playback.result.try_recv() {
-            Ok(result) => return focus_error.map_or(result, Err),
+            Ok(result) => return result.and_then(|outcome| focus_error.map_or(Ok(outcome), Err)),
             Err(TryRecvError::Empty) => {
                 if focus_error.is_none() && !stop() {
                     if let Err(error) = check_target() {
@@ -242,7 +254,10 @@ pub fn enable_dpi_awareness() -> io::Result<()> {
 }
 
 fn validate(scenario: &Scenario, desktop: Option<Desktop>) -> io::Result<()> {
-    scenario.validate_motion()?;
+    prepare(scenario, desktop).map(drop)
+}
+
+fn prepare(scenario: &Scenario, desktop: Option<Desktop>) -> io::Result<Scenario> {
     let scenario = scenario.expand_recorded()?;
     let mut duration = Duration::ZERO;
     let start = Instant::now();
@@ -260,7 +275,7 @@ fn validate(scenario: &Scenario, desktop: Option<Desktop>) -> io::Result<()> {
             return Err(invalid("Длительность сценария слишком велика"));
         }
     }
-    Ok(())
+    Ok(scenario)
 }
 
 #[derive(Clone, Copy)]

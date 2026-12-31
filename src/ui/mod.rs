@@ -415,6 +415,7 @@ impl MainWindow {
                 (*scenario).clone(),
                 options,
                 &worker_stop,
+                Arc::clone(&worker_stop),
                 target,
                 |update| {
                     send(Message::Progress(match update {
@@ -476,15 +477,17 @@ impl MainWindow {
         let edited = self.editor.as_ref().map(|editor| editor.scenario.clone());
         self.start_job(context, None, false, Status::Saving, move |send| {
             let scenario = edited.map_or(scenario, Arc::new);
-            let result = validate_scenario(&scenario).and_then(|()| {
-                let saved = if confirm_overwrite {
-                    save_to_path(&path, &scenario, |path| confirm_replace(owner, path))?
-                } else {
-                    write_json_replace(&path, &scenario)?;
-                    true
-                };
-                Ok(saved.then(|| Loaded::new(path, scenario)))
-            });
+            let result = check_scenario_path(&path)
+                .and_then(|()| validate_scenario(&scenario))
+                .and_then(|()| {
+                    let saved = if confirm_overwrite {
+                        save_to_path(&path, &scenario, |path| confirm_replace(owner, path))?
+                    } else {
+                        write_json_replace(&path, &scenario)?;
+                        true
+                    };
+                    Ok(saved.then(|| Loaded::new(path, scenario)))
+                });
             send(Message::Saved(result));
         });
     }
@@ -1438,7 +1441,38 @@ fn load_selected(owner: isize, last_directory: Option<&Path>) -> io::Result<Opti
     load_path(path).map(Some)
 }
 
+fn check_scenario_path(path: &Path) -> io::Result<()> {
+    if let Some(directory) = profile_file("") {
+        check_profile_path(path, &directory)?;
+    }
+    Ok(())
+}
+
+fn check_profile_path(path: &Path, directory: &Path) -> io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(());
+    };
+    let name = name.trim_end_matches([' ', '.']);
+    if ["recent.json", "windows.json", "hotkeys.json"]
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+        && directory.try_exists()?
+        && fs::canonicalize(parent)?
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&fs::canonicalize(directory)?.to_string_lossy())
+    {
+        return Err(io::Error::other(
+            "Этот файл используется для настроек Keyo. Выбери другой путь.",
+        ));
+    }
+    Ok(())
+}
+
 fn load_path(path: PathBuf) -> io::Result<Loaded> {
+    check_scenario_path(&path)?;
     let scenario = read_json(BufReader::new(File::open(&path)?))?;
     validate_scenario(&scenario)?;
     Ok(Loaded::new(path, Arc::new(scenario)))
@@ -1449,6 +1483,7 @@ fn save_to_path(
     scenario: &Scenario,
     confirm: impl FnOnce(&Path) -> bool,
 ) -> io::Result<bool> {
+    check_scenario_path(path)?;
     match write_json_new(path, scenario) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -1697,6 +1732,15 @@ mod tests {
         assert!(
             matches!(result, Message::Opened(Err(error)) if error.kind() == io::ErrorKind::NotFound)
         );
+    }
+
+    #[test]
+    fn regression_profile_files_are_reserved() {
+        let root = std::env::temp_dir();
+        for name in ["RECENT.JSON", "windows.json", "Hotkeys.json"] {
+            assert!(check_profile_path(&root.join(".").join(name), &root).is_err());
+        }
+        assert!(check_profile_path(&root.join("scenario.json"), &root).is_ok());
     }
 
     #[test]

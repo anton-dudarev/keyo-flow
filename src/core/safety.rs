@@ -42,9 +42,16 @@ impl<'a, SendEvent: FnMut(&Event) -> io::Result<()>> PressedInputGuard<'a, SendE
     pub(super) fn release_all(&mut self) -> io::Result<()> {
         let mut result = Ok(());
         while let Some(release) = self.releases.pop() {
-            result = result.and((self.send)(&release));
+            if (self.send)(&release).is_err() {
+                result = result.and((self.send)(&release));
+            }
         }
-        result
+        result.map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("Повторная попытка отпустить клавишу или кнопку мыши не удалась. {error}"),
+            )
+        })
     }
 }
 

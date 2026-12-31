@@ -123,14 +123,28 @@ pub fn play_with_options(
 pub(crate) fn play_with_guard(
     scenario: Scenario,
     options: PlaybackOptions,
-    mut before_event: impl FnMut(&Event) -> io::Result<()> + Send + 'static,
-    mut send: impl FnMut(&Event) -> io::Result<()> + Send + 'static,
+    before_event: impl FnMut(&Event) -> io::Result<()> + Send + 'static,
+    send: impl FnMut(&Event) -> io::Result<()> + Send + 'static,
 ) -> io::Result<Playback> {
     options.validate(&scenario)?;
     let scenario = scenario.expand_recorded()?;
+    play_prepared(
+        scenario,
+        options,
+        Arc::new(AtomicBool::new(false)),
+        before_event,
+        send,
+    )
+}
 
+pub(crate) fn play_prepared(
+    scenario: Scenario,
+    options: PlaybackOptions,
+    stopped: Arc<AtomicBool>,
+    mut before_event: impl FnMut(&Event) -> io::Result<()> + Send + 'static,
+    mut send: impl FnMut(&Event) -> io::Result<()> + Send + 'static,
+) -> io::Result<Playback> {
     let (sender, result) = mpsc::channel();
-    let stopped = Arc::new(AtomicBool::new(false));
     let worker_stop = Arc::clone(&stopped);
     let pass = Arc::new(Mutex::new(None));
     let worker_pass = Arc::clone(&pass);
@@ -187,17 +201,30 @@ fn run(
         });
         let mut elapsed_micros = 0;
         let mut input = PressedInputGuard::new(send);
-        for timed in &scenario.events {
-            elapsed_micros += u128::from(timed.delay_micros);
-            let deadline = target_time(start, elapsed_micros, options.speed)?;
-            if !wait_until(deadline, stopped) {
-                input.release_all()?;
-                return Ok(PlaybackOutcome::Stopped);
+        let outcome = (|| -> io::Result<PlaybackOutcome> {
+            for timed in &scenario.events {
+                elapsed_micros += u128::from(timed.delay_micros);
+                let deadline = target_time(start, elapsed_micros, options.speed)?;
+                if !wait_until(deadline, stopped) {
+                    return Ok(PlaybackOutcome::Stopped);
+                }
+                before_event(&timed.event)?;
+                if stopped.load(Ordering::Relaxed) {
+                    return Ok(PlaybackOutcome::Stopped);
+                }
+                input.send(&timed.event)?;
             }
-            before_event(&timed.event)?;
-            input.send(&timed.event)?;
+            Ok(PlaybackOutcome::Completed)
+        })();
+        if let Err(cleanup) = input.release_all() {
+            return Err(match outcome {
+                Err(error) => io::Error::new(error.kind(), format!("{error}. {cleanup}")),
+                Ok(_) => cleanup,
+            });
         }
-        input.release_all()?;
+        if outcome? == PlaybackOutcome::Stopped {
+            return Ok(PlaybackOutcome::Stopped);
+        }
         if matches!(options.repeats, RepeatMode::Count(count) if number == u64::from(count)) {
             return Ok(PlaybackOutcome::Completed);
         }
@@ -236,6 +263,98 @@ mod tests {
     use super::*;
     use crate::core::scenario::{KeyboardKey, ScanCode, TimedEvent};
     use crate::core::timeline::smooth_steps;
+
+    #[test]
+    fn cancelled_prepared_playback_never_sends_first_event() {
+        let scenario = Scenario {
+            coordinates: Default::default(),
+            events: vec![TimedEvent {
+                delay_micros: 0,
+                event: Event::Scroll { x: 0, y: 1 },
+            }],
+        };
+        let playback = play_prepared(
+            scenario,
+            PlaybackOptions::default(),
+            Arc::new(AtomicBool::new(true)),
+            |_| Ok(()),
+            |_| panic!("Отменённый сценарий отправил событие"),
+        )
+        .unwrap();
+        assert_eq!(
+            playback
+                .result
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap(),
+            PlaybackOutcome::Stopped
+        );
+        assert!(playback.current_pass().is_none());
+    }
+
+    #[test]
+    fn regression_cancel_during_check_blocks_send() {
+        let stopped = AtomicBool::new(false);
+        let scenario = Scenario {
+            coordinates: Default::default(),
+            events: vec![TimedEvent {
+                delay_micros: 0,
+                event: Event::Scroll { x: 0, y: 1 },
+            }],
+        };
+        let result = run(
+            &scenario,
+            PlaybackOptions::default(),
+            &stopped,
+            &Mutex::new(None),
+            &mut |_| {
+                stopped.store(true, Ordering::Relaxed);
+                Ok(())
+            },
+            &mut |_| panic!("Событие после остановки"),
+        )
+        .unwrap();
+        assert_eq!(result, PlaybackOutcome::Stopped);
+    }
+
+    #[test]
+    fn regression_cleanup_retries_and_reports_both_errors() {
+        let stopped = AtomicBool::new(false);
+        let scenario = Scenario {
+            coordinates: Default::default(),
+            events: [
+                Event::KeyDown {
+                    key: "ControlLeft".into(),
+                },
+                Event::Scroll { x: 0, y: 1 },
+            ]
+            .map(|event| TimedEvent {
+                delay_micros: 0,
+                event,
+            })
+            .into(),
+        };
+        let mut attempts = 0;
+        let err = run(
+            &scenario,
+            PlaybackOptions::default(),
+            &stopped,
+            &Mutex::new(None),
+            &mut |_| Ok(()),
+            &mut |event| match event {
+                Event::Scroll { .. } => Err(io::Error::other("прокрутка")),
+                Event::KeyUp { .. } => {
+                    attempts += 1;
+                    Err(io::Error::other("отпускание"))
+                }
+                _ => Ok(()),
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(attempts, 2);
+        assert!(err.contains("прокрутка") && err.contains("отпускание"));
+    }
 
     #[test]
     fn varied_playback_can_stop_during_a_hold_and_release_input() {

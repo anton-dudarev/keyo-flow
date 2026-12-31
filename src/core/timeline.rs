@@ -130,16 +130,13 @@ impl Scenario {
         }
         let mut cursor = 0_u128;
         let mut rows = Vec::with_capacity(self.events.len());
-        let mut release_order = 0;
-        let mut previous = None;
+        let release_order = self
+            .release_positions(|_, _| false)
+            .get(&up)
+            .copied()
+            .unwrap_or(0);
         for (index, timed) in self.events.iter().enumerate() {
             cursor += u128::from(timed.delay_micros);
-            release_order = if previous == Some(cursor) {
-                release_order + 1
-            } else {
-                0
-            };
-            previous = Some(cursor);
             rows.push((cursor, timed.event.clone()));
             if index == up {
                 break;
@@ -203,6 +200,63 @@ impl Scenario {
     }
 
     pub(crate) fn expand_row(&self, selected: Option<usize>) -> io::Result<Self> {
+        self.validate_motion()?;
+        let rows = self
+            .expanded_rows(selected)
+            .into_iter()
+            .map(|(at, _, event)| (at, event))
+            .collect();
+        Ok(Self {
+            coordinates: self.coordinates,
+            events: ordered(rows)?,
+        })
+    }
+
+    // Учитываем и точки траекторий, и скрытые отпускания в одной микросекунде.
+    fn release_positions(
+        &self,
+        mut removed: impl FnMut(usize, usize) -> bool,
+    ) -> HashMap<usize, u64> {
+        let mut positions = HashMap::new();
+        let mut previous = None;
+        let mut order = 0;
+        let mut counts = vec![0; self.events.len()];
+        for (at, source, event) in self.expanded_rows(None) {
+            let point = counts[source];
+            counts[source] += 1;
+            if removed(source, point) {
+                continue;
+            }
+            if previous != Some(at) {
+                order = 0;
+                previous = Some(at);
+            }
+            if matches!(event, Event::KeyUp { .. } | Event::MouseUp { .. }) {
+                positions.insert(source, order);
+            }
+            order += 1;
+        }
+        positions
+    }
+
+    pub(crate) fn update_release_orders(&mut self, removed: impl FnMut(usize, usize) -> bool) {
+        if !self
+            .events
+            .iter()
+            .any(|row| matches!(row.event, Event::KeySpan { .. } | Event::MouseHold { .. }))
+        {
+            return;
+        }
+        for (index, order) in self.release_positions(removed) {
+            if let Event::KeySpan { release_order, .. } | Event::MouseHold { release_order, .. } =
+                &mut self.events[index].event
+            {
+                *release_order = order;
+            }
+        }
+    }
+
+    fn expanded_rows(&self, selected: Option<usize>) -> Vec<(u128, usize, Event)> {
         let mut cursor = 0;
         let mut release = None;
         for (index, timed) in self.events.iter().enumerate() {
@@ -298,9 +352,9 @@ impl Scenario {
                     );
                 }
                 Event::MouseMoveSmooth { x, y, .. } if expand => {
-                    let from = position.ok_or_else(|| {
-                        io::Error::other("Для плавного движения нужна начальная точка")
-                    })?;
+                    // При удалении из незавершённого черновика нужны только времена шагов.
+                    // Для воспроизведения начальную точку заранее проверяет expand_row.
+                    let from = position.unwrap_or((*x, *y));
                     for (offset, event) in
                         smooth_steps(from, (*x, *y), timed.event.duration_micros())
                     {
@@ -364,23 +418,16 @@ impl Scenario {
                 }
             }
         }
-        let merged = merged
-            .into_iter()
-            .map(|(at, source, mut event)| {
-                if let (
-                    Some(order),
-                    Event::MouseHold { release_order, .. } | Event::KeySpan { release_order, .. },
-                ) = (retained_orders.get(&source), &mut event)
-                {
-                    *release_order = *order;
-                }
-                (at, event)
-            })
-            .collect();
-        Ok(Self {
-            coordinates: self.coordinates,
-            events: ordered(merged)?,
-        })
+        for (_, source, event) in &mut merged {
+            if let (
+                Some(order),
+                Event::MouseHold { release_order, .. } | Event::KeySpan { release_order, .. },
+            ) = (retained_orders.get(source), event)
+            {
+                *release_order = *order;
+            }
+        }
+        merged
     }
 }
 
@@ -411,6 +458,18 @@ pub(super) fn smooth_steps(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regression_merge_preserves_drag_endpoint() {
+        let mut scenario=crate::storage::read_json(br#"{"version":2,"events":[
+        {"delay_micros":0,"event":{"type":"mouse_down","button":"left"}},
+        {"delay_micros":10,"event":{"type":"mouse_path","points":[{"x":1,"y":1,"offset_micros":0},{"x":2,"y":2,"offset_micros":20}]}},
+        {"delay_micros":0,"event":{"type":"mouse_up","button":"left"}}
+        ]}"#.as_slice()).unwrap();
+        let expected = scenario.expand_recorded().unwrap();
+        scenario.merge_hold(0, 2).unwrap();
+        assert_eq!(scenario.expand_recorded().unwrap(), expected);
+    }
 
     #[test]
     fn merging_uses_the_pressed_key_and_preserves_intermediate_actions() {

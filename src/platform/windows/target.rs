@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-    SetForegroundWindow, ShowWindowAsync, SW_RESTORE,
+    GetAncestor, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
+    IsIconic, SetForegroundWindow, ShowWindowAsync, WindowFromPoint, GA_ROOT, SW_RESTORE,
 };
 
 use crate::core::scenario::{CoordinateSpace, WINDOW_COORDINATE_MAX};
@@ -82,6 +82,13 @@ mod tests {
             Err(io::Error::other("Нет активного окна"))
         })
         .is_err());
+    }
+
+    #[test]
+    fn regression_pointer_must_hit_target_root() {
+        assert!(TARGET.check_pointer_root(1).is_ok());
+        assert!(TARGET.check_pointer_root(2).is_err());
+        assert!(TARGET.check_pointer_root(0).is_err());
     }
 
     #[test]
@@ -190,6 +197,17 @@ impl PlaybackTarget {
         if self.client_area()?.normalize(point.x, point.y).is_none() {
             return Err(super::invalid(
                 "Курсор находится за пределами целевого окна",
+            ));
+        }
+        // SAFETY: обе функции работают с копией точки и дескриптором Windows.
+        let root = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
+        self.check_pointer_root(root as isize)
+    }
+
+    fn check_pointer_root(self, root: isize) -> io::Result<()> {
+        if root != self.window || root == 0 {
+            return Err(super::invalid(
+                "Под курсором нет целевого окна. Проверь, не перекрыто ли оно.",
             ));
         }
         Ok(())
